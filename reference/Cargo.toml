@@ -1,0 +1,14 @@
+[package]
+name = "seal-cut-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Nuthatch's own Seal-Cut, AdaptiveWindow and rollback logic behind seal-cut-rt's wire protocol"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+# Nuthatch's CI runs the debug and test profiles, where an overflow panics. Keep that in release too,
+# so `PANIC overflow` answers the same however this is built.
+[profile.release]
+overflow-checks = true

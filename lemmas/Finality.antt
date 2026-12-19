@@ -1,0 +1,87 @@
+-- What the seal ceiling and the rollback decision guarantee: the ceiling never passes the tip and
+-- never trusts a `finalized` tag at or past it (#1667), and a rollback never crosses the sealed
+-- watermark, never goes below the nest's origin (#2174), and always rewinds strictly.
+
+from Prim.Native.Nat use ℕ, max, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.seal_cut.specs.Finality use
+    Plan, ceiling_depth, ceiling_tag, decide, effective_ancestor, noop, or_else, overflow, rewind,
+    rollback, terminal
+from native.Bool use eqb
+from std.Bool use Bool
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub ceiling_depth_below_tip : (depth tip : ℕ) → ceiling_depth depth tip ≤ tip
+ceiling_depth_below_tip depth tip = grind
+
+pub ceiling_tag_below_tip : (fallback tip : ℕ) (tag : Option ℕ) → ceiling_tag fallback tip tag ≤ tip
+ceiling_tag_below_tip fallback tip none = grind
+ceiling_tag_below_tip fallback tip (some n) = grind
+
+pub tag_below_tip_trusted : (fallback tip n : ℕ) → n < tip → ceiling_tag fallback tip (some n) ≡ n
+tag_below_tip_trusted fallback tip n below = grind
+
+-- #1667: an endpoint that aliases `finalized` to `latest` is answered with the depth fallback.
+pub tag_at_or_past_tip_distrusted : (fallback tip n : ℕ) → tip ≤ n
+    → ceiling_tag fallback tip (some n) ≡ tip - fallback
+tag_at_or_past_tip_distrusted fallback tip n past = grind
+
+-- With any fallback depth at all, the tip block itself is never sealable, whatever the tag says.
+pub tip_never_sealed : (fallback tip : ℕ) (tag : Option ℕ) → 1 ≤ fallback → 1 ≤ tip
+    → ceiling_tag fallback tip tag < tip
+tip_never_sealed fallback tip none deep high = grind
+tip_never_sealed fallback tip (some n) deep high = grind
+
+-- The decision's outcomes, by what it read.
+pub decide_kinds : (deepest : Bool) (a last sealed : ℕ)
+    → ((decide deepest a last sealed).kind ≡ rewind → (sealed ≤ a) × (a < last))
+      × ((decide deepest a last sealed).kind ≡ terminal → (a < sealed) × (a < last))
+      × ((decide deepest a last sealed).kind ≡ noop → last ≤ a)
+      × ((decide deepest a last sealed).kind ≡ overflow → a ≡ 18446744073709551615)
+decide_kinds deepest a last sealed = grind
+
+-- A rollback never crosses the sealed watermark: the block it rewinds to is at or above it, and
+-- every block it removes is above that.
+pub rollback_never_below_sealed : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).kind ≡ rewind
+    → or_else sealed 0 ≤ (rollback a start last sealed).ancestor
+rollback_never_below_sealed a start last sealed is_rewind = grind
+
+-- It rewinds strictly: the new last block is below the old one, and the cursor resumes just above
+-- the ancestor.
+pub rollback_rewinds_strictly : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).kind ≡ rewind
+    → ((rollback a start last sealed).ancestor < (rollback a start last sealed).last_indexed)
+      × ((rollback a start last sealed).resume ≡ (rollback a start last sealed).ancestor + 1)
+rollback_rewinds_strictly a start last sealed is_rewind = grind
+
+-- A nest that never reached the fork is left alone, and its cursor is not bumped past what it
+-- indexed plus one.
+pub noop_leaves_cursor : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).kind ≡ noop
+    → ((rollback a start last sealed).last_indexed ≤ (rollback a start last sealed).ancestor)
+      × ((rollback a start last sealed).resume ≡ (rollback a start last sealed).ancestor + 1)
+noop_leaves_cursor a start last sealed is_noop = grind
+
+-- A fork below the watermark is terminal, and one at or above it never is.
+pub terminal_exactly_below_sealed : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).kind ≡ terminal
+    → (rollback a start last sealed).ancestor < or_else sealed 0
+terminal_exactly_below_sealed a start last sealed is_terminal = grind
+
+-- #2174: nothing below the origin was indexed, so no rollback goes below it.
+pub rollback_respects_origin : (a : ℕ) (start last sealed : Option ℕ)
+    → (or_else start 0 - 1 ≤ (rollback a start last sealed).ancestor)
+      × (a ≤ (rollback a start last sealed).ancestor)
+rollback_respects_origin a start last sealed = grind
+
+-- `detect_reorg`'s 0 (no checkpoint survived) is reported as such, never as a fork at genesis.
+pub deepest_is_ancestor_zero : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).deepest ≡ eqb a 0
+deepest_is_ancestor_zero a start last sealed = grind
+
+-- The one outcome where Rust's `ancestor + 1` overflows is the noop at `u64::MAX`.
+pub overflow_only_at_max : (a : ℕ) (start last sealed : Option ℕ)
+    → (rollback a start last sealed).kind ≡ overflow
+    → (rollback a start last sealed).ancestor ≡ 18446744073709551615
+overflow_only_at_max a start last sealed is_overflow = grind

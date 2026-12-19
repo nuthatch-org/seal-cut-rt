@@ -1,0 +1,6 @@
+-- The theorems about the model, in `lemmas/`. Other crates may import them as
+-- `Rattle.seal_cut.specs.Lemmas.NAME`.
+
+pub mod Window
+pub mod Finality
+pub mod Cut

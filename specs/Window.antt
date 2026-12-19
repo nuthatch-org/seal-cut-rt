@@ -1,0 +1,169 @@
+-- The AdaptiveWindow controller of nuthatch `src/chunker.rs`, as a state and its steps (RFC-0004 §2).
+--
+-- Each step is the Rust method of the same name, statement for statement; `src/lib.rt` proves its
+-- methods equal to these. `lemmas/Window.antt` proves what the steps keep: `Valid`, the bounds
+-- invariant `1 ≤ least ≤ window ≤ most ≤ hard`.
+--
+-- The Rust fields are renamed where a name would hide a function here: `min` is `least`, `max` is
+-- `most`, `served_whole` is `widest`, `hard_max` is `hard`, `whole_streak` is `streak` and
+-- `streak_needed` is `needed`.
+
+from Prim.Native.Nat use ℕ, max, min, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+
+-- `u64::MAX`, and the modulus of a cast to `u64`.
+abbrev pub word_max : ℕ
+word_max = 18446744073709551615
+
+abbrev pub word_size : ℕ
+word_size = 18446744073709551616
+
+-- `RECOVERY_STREAK` and `MAX_RECOVERY_STREAK`.
+abbrev pub recovery_streak : ℕ
+recovery_streak = 4
+
+abbrev pub max_recovery_streak : ℕ
+max_recovery_streak = 64
+
+pub record Window : Type 0 where
+  pub window : ℕ
+  pub target : ℕ
+  pub least : ℕ
+  pub most : ℕ
+  pub widest : ℕ
+  pub hard : ℕ
+  pub learned : Option ℕ
+  pub streak : ℕ
+  pub needed : ℕ
+  pub probing : Bool
+  pub halved : Bool
+
+-- A `Window` from the struct's fields, in their order in `src/lib.rt`. Its model is this.
+abbrev pub window_of :
+    (window target least most widest hard : ℕ) (learned : Option ℕ) (streak needed : ℕ)
+    (probing halved : Bool) → Window
+window_of window target least most widest hard learned streak needed probing halved = record {
+  window = window; target = target; least = least; most = most; widest = widest; hard = hard;
+  learned = learned; streak = streak; needed = needed; probing = probing; halved = halved }
+
+-- `x.saturating_mul(k)` on a `u64`.
+abbrev pub saturated : ℕ → ℕ
+saturated x = min x word_max
+
+-- `Ord::clamp`, which `src/lib.rt` calls only with `lo ≤ hi`.
+abbrev pub clamp : ℕ → ℕ → ℕ → ℕ
+clamp x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)
+
+-- `(window as u128 * target as u128 / logs as u128) as u64`: the cast keeps the low 64 bits.
+abbrev pub scaled : ℕ → ℕ → ℕ → ℕ
+scaled window target logs = window * target / logs % word_size
+
+-- `observed`'s `next`: 4x growth on an empty range, else proportional and damped to 4x either way.
+abbrev pub next_window : ℕ → ℕ → ℕ → ℕ
+next_window window target logs =
+    cond (eqb logs 0) (saturated (window * 4))
+      (clamp (scaled window target logs) (max (window / 4) 1) (saturated (window * 4)))
+
+-- Never more than one 4x step past a width served whole (#672); free before any evidence.
+abbrev pub evidence_ceiling : ℕ → ℕ → ℕ
+evidence_ceiling widest most = cond (eqb widest 0) most (min (saturated (widest * 4)) most)
+
+-- `AdaptiveWindow::new`. Rust's `clamp` panics unless `max least 1 ≤ most`.
+abbrev pub start : (initial target least most : ℕ) → Window
+start initial target least most =
+    window_of (clamp initial (max least 1) most) (max target 1) (max least 1) most 0 most none 0
+      recovery_streak false false
+
+abbrev pub observed : Window → ℕ → Window
+observed w logs = record w {
+  window = clamp (next_window w.window w.target logs) w.least
+    (max (evidence_ceiling w.widest w.most) w.least) }
+
+-- The ceiling a doubling reaches: never past the configured one.
+abbrev pub doubled : ℕ → ℕ → ℕ
+doubled most hard = min (saturated (most * 2)) hard
+
+-- The lesson moves only when recovery climbs past it (#1170, review).
+abbrev pub lifts : Option ℕ → ℕ → Bool
+lifts none _ = true
+lifts (some l) most = ltb l most
+
+abbrev pub learned_after : Option ℕ → ℕ → ℕ → Option ℕ
+learned_after learned most hard =
+    cond (lifts learned most) (cond (ltb most hard) (some most) none) learned
+
+-- A full streak at the lowered ceiling doubles it (#1170). A doubling that held ends the longer wait.
+abbrev pub double : Window → Window
+double w = record w {
+  needed = cond w.probing recovery_streak w.needed;
+  probing = true;
+  most = doubled w.most w.hard;
+  learned = learned_after w.learned (doubled w.most w.hard) w.hard;
+  streak = 0 }
+
+abbrev pub count : Window → Window
+count w = cond (ltb (w.streak + 1) w.needed) (record w { streak = w.streak + 1 }) (double w)
+
+-- Exactly at the lowered ceiling, not at least (#1170).
+abbrev pub whole_step : Window → ℕ → Window
+whole_step w width = cond (ltb w.most w.hard) (cond (eqb width w.most) (count w) w) w
+
+abbrev pub served_whole : Window → ℕ → Window
+served_whole w width = whole_step (record w { widest = max w.widest width }) width
+
+abbrev pub lesson : Option ℕ → ℕ → ℕ
+lesson none x = x
+lesson (some l) x = min l x
+
+-- A refusal: the ceiling drops to the width that came back whole (#672), the count restarts
+-- (#1170), and a refused recovery waits twice as long next time (#1787).
+abbrev pub split_at : Window → ℕ → Window
+split_at w x = record w {
+  most = min w.most x;
+  window = min w.window (min w.most x);
+  learned = some (lesson w.learned x);
+  streak = 0;
+  needed = cond w.probing (min (w.needed * 2) max_recovery_streak) w.needed;
+  probing = false }
+
+abbrev pub served_by_splitting : Window → ℕ → Window
+served_by_splitting w narrowest = split_at w (max narrowest w.least)
+
+abbrev pub too_large : Window → Window
+too_large w = record w { window = max (w.window / 2) w.least; streak = 0; halved = true }
+
+-- A tip loop's window came back (#2700).
+abbrev pub served : Window → ℕ → Window
+served w width =
+    cond w.halved
+      (cond (eqb width w.window) (served_by_splitting (record w { halved = false }) width) w)
+      (served_whole w width)
+
+-- The configured ceiling moves; a refusal's lesson is re-applied beneath it (#458, #1170).
+abbrev pub capped : Option ℕ → ℕ → ℕ
+capped none hard = hard
+capped (some l) hard = min l hard
+
+abbrev pub set_max : Window → ℕ → Window
+set_max w most = record w {
+  hard = max most w.least;
+  most = capped w.learned (max most w.least);
+  window = min w.window (capped w.learned (max most w.least)) }
+
+abbrev pub capped_at : Window → Option ℕ → Window
+capped_at w none = w
+capped_at w (some c) = set_max w (min c w.hard)
+
+-- The bounds invariant, and what keeps each step's arithmetic in range.
+abbrev pub Lesson : Option ℕ → ℕ → Type 0
+Lesson none _ = Unit {0}
+Lesson (some l) least = least ≤ l
+
+abbrev pub Valid : Window → Type 0
+Valid w =
+    (1 ≤ w.least) × (w.least ≤ w.window) × (w.window ≤ w.most) × (w.most ≤ w.hard)
+    × (w.hard ≤ word_max) × (1 ≤ w.target) × (w.target ≤ word_max) × (w.widest ≤ word_max)
+    × Lesson w.learned w.least × (w.streak < w.needed) × (recovery_streak ≤ w.needed)
+    × (w.needed ≤ max_recovery_streak)

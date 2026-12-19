@@ -1,0 +1,103 @@
+-- What AdaptiveWindow guarantees: every step keeps `Valid`, the bounds invariant
+-- `1 ≤ least ≤ window ≤ most ≤ hard ≤ u64::MAX`, so none of them overflows, underflows or hands
+-- `Ord::clamp` a `min > max`; and the properties behind #458, #672 and #1170.
+
+from Prim.Native.Nat use ℕ, max, min, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.seal_cut.specs.Window use
+    Valid, Window, capped, capped_at, clamp, double, doubled, evidence_ceiling, learned_after,
+    lesson, lifts, next_window, observed, saturated, scaled, served, served_by_splitting,
+    served_whole, set_max, split_at, start, too_large, whole_step, count, word_max, word_size
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub clamp_within : (x lo hi : ℕ) → lo ≤ hi → (lo ≤ clamp x lo hi) × (clamp x lo hi ≤ hi)
+clamp_within x lo hi ordered = grind
+
+-- The damping bounds of `observed` never cross: `max (w / 4) 1 ≤ min (4 w) u64::MAX`.
+pub damping_ordered : (w : ℕ) → 1 ≤ w → w ≤ word_max → max (w / 4) 1 ≤ saturated (w * 4)
+damping_ordered w pos small = grind
+
+pub start_valid : (initial target least most : ℕ)
+    → max least 1 ≤ most → most ≤ word_max → target ≤ word_max
+    → Valid (start initial target least most)
+start_valid initial target least most fits small aim = grind
+
+pub observed_valid : (w : Window) (logs : ℕ) → Valid w → Valid (observed w logs)
+observed_valid w logs v = grind
+
+pub too_large_valid : (w : Window) → Valid w → Valid (too_large w)
+too_large_valid w v = grind
+
+pub split_valid : (w : Window) (narrowest : ℕ) → Valid w → Valid (served_by_splitting w narrowest)
+split_valid w narrowest v = grind
+
+pub served_whole_valid : (w : Window) (width : ℕ) → width ≤ word_max → Valid w → Valid (served_whole w width)
+served_whole_valid w width small v = grind
+
+pub served_valid : (w : Window) (width : ℕ) → width ≤ word_max → Valid w → Valid (served w width)
+served_valid w width small v = grind
+
+pub set_max_valid : (w : Window) (most : ℕ) → most ≤ word_max → Valid w → Valid (set_max w most)
+set_max_valid w most small v = grind
+
+pub capped_at_valid : (w : Window) (c : Option ℕ) → Valid w → Valid (capped_at w c)
+capped_at_valid w none v = v
+capped_at_valid w (some c) v = set_max_valid w (min c w.hard) (grind) v
+
+-- #458: re-bounding the ceiling clamps the window down at once, never up, so lifting the ceiling
+-- later regrows it through `observed`'s 4x damping instead of handing back a silent drift.
+pub set_max_clamps_window : (w : Window) (most : ℕ)
+    → ((set_max w most).window ≤ w.window) × ((set_max w most).window ≤ (set_max w most).most)
+set_max_clamps_window w most = grind
+
+pub observed_damped : (w : Window) (logs : ℕ) → Valid w → (observed w logs).window ≤ w.window * 4
+observed_damped w logs v = grind
+
+-- #672: growth goes at most one 4x step past a width served whole...
+pub observed_within_evidence : (w : Window) (logs : ℕ) → Valid w → 0 < w.widest
+    → (observed w logs).window ≤ max (min (w.widest * 4) w.most) w.least
+observed_within_evidence w logs v evidence = grind
+
+-- ...and a fetch that only succeeded by splitting lowers the ceiling to what came back whole.
+pub split_lowers_ceiling : (w : Window) (narrowest : ℕ) → Valid w
+    → ((served_by_splitting w narrowest).most ≤ max narrowest w.least)
+      × ((served_by_splitting w narrowest).window ≤ (served_by_splitting w narrowest).most)
+split_lowers_ceiling w narrowest v = grind
+
+-- #1170: only a window served whole exactly at the lowered ceiling is evidence...
+
+pub whole_ignores_other_widths : (w : Window) (width : ℕ) → (width ≡ w.most → ⊥)
+    → ((served_whole w width).most ≡ w.most) × ((served_whole w width).streak ≡ w.streak)
+whole_ignores_other_widths w width other = grind
+
+-- ...recovery never lowers the ceiling, at most doubles it, and never passes the configured one...
+pub whole_recovers_within_bounds : (w : Window) (width : ℕ) → Valid w
+    → (w.most ≤ (served_whole w width).most) × ((served_whole w width).most ≤ w.most * 2)
+      × ((served_whole w width).most ≤ w.hard)
+whole_recovers_within_bounds w width v = grind
+
+-- ...an unlowered ceiling never grows...
+pub unlowered_ceiling_stays : (w : Window) (width : ℕ) → w.most ≡ w.hard
+    → (served_whole w width).most ≡ w.most
+unlowered_ceiling_stays w width unlowered = grind
+
+-- ...a refusal restarts the count...
+pub refusal_restarts_count : (w : Window) (narrowest : ℕ)
+    → ((served_by_splitting w narrowest).streak ≡ 0) × ((too_large w).streak ≡ 0)
+refusal_restarts_count w narrowest = grind
+
+-- ...and re-applying the configured cap cannot undo the lesson (#1170, review).
+pub set_max_keeps_lesson : (w : Window) (most l : ℕ) → w.learned ≡ some l
+    → (set_max w most).most ≡ min l (max most w.least)
+set_max_keeps_lesson w most l learned = grind
+
+-- #1787: a recovery refused again waits longer, but never past `MAX_RECOVERY_STREAK`.
+pub refused_wait_bounded : (w : Window) (narrowest : ℕ) → Valid w
+    → (w.needed ≤ (served_by_splitting w narrowest).needed) × ((served_by_splitting w narrowest).needed ≤ 64)
+refused_wait_bounded w narrowest v = grind
+
+-- `window as u128 * target as u128` in `observed` never overflows a `u128`.
+pub mul_below : (a b : ℕ) → a < word_size → b < word_size → a * b < word_size * word_size
+mul_below a b small_a small_b = grind

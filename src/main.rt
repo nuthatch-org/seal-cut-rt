@@ -1,0 +1,13 @@
+//! `seal_cut_oracle`: the stdin/stdout differential oracle. One request per line in, one reply per
+//! line out (README.md, "Wire protocol"). Everything it runs is in the `seal_cut` library, which uses
+//! no FFI, so `IsCompiledFrom` covers this whole binary.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+/// 0 once standard input ends, 2 if a read or a write fails.
+#[unconfined]
+#[never_panics]
+fn main() -> u8 {
+    seal_cut::serve()
+}

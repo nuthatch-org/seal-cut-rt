@@ -1,0 +1,14 @@
+[package]
+name = "seal_cut"
+version = "0.1.0"
+edition = "2024"
+proved = true
+description = "Nuthatch's Seal-Cut, AdaptiveWindow and reorg/finality rollback kernel, formally verified in Rattle"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nuthatch-org/seal-cut-rt"
+rattle = { path = "../rattle/rattle" }
+
+[build]
+o3 = false
+with_tests = false
+proves_on_build = true

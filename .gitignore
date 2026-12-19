@@ -1,0 +1,5 @@
+/bazel-*
+/MODULE.bazel.lock
+/target/
+*.verdict
+__pycache__/

@@ -1,0 +1,30 @@
+{
+ "schema": "seal-cut-rt/vectors/v1",
+ "title": "the wire protocol's errors and lexing",
+ "source": {
+  "repository": "nuthatch-org/nuthatch",
+  "commit": "634cc121"
+ },
+ "generated_by": "scripts/gen_vectors.py, replies from reference/ (Nuthatch's code, verbatim)",
+ "cases": [
+  {"name": "unknown_command", "origin": "README.md#wire-protocol", "input": {"line": "seal 1 2 3"}, "request": "seal 1 2 3", "expected": {"outcome": "error", "error": "unknown-command"}, "response": "ERR unknown-command"},
+  {"name": "missing_argument", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 64 1000"}, "request": "ceiling depth 64 1000", "expected": {"outcome": "error", "error": "missing-argument"}, "response": "ERR missing-argument"},
+  {"name": "bad_number", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 64 1x00 -"}, "request": "ceiling depth 64 1x00 -", "expected": {"outcome": "error", "error": "bad-number"}, "response": "ERR bad-number"},
+  {"name": "number_too_large", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 18446744073709551616 1000 -"}, "request": "ceiling depth 18446744073709551616 1000 -", "expected": {"outcome": "error", "error": "bad-number"}, "response": "ERR bad-number"},
+  {"name": "negative_number", "origin": "README.md#wire-protocol", "input": {"line": "rollback -5 - - -"}, "request": "rollback -5 - - -", "expected": {"outcome": "error", "error": "bad-number"}, "response": "ERR bad-number"},
+  {"name": "trailing_argument", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 64 1000 - 7"}, "request": "ceiling depth 64 1000 - 7", "expected": {"outcome": "error", "error": "trailing-argument"}, "response": "ERR trailing-argument"},
+  {"name": "bad_ceiling_mode", "origin": "README.md#wire-protocol", "input": {"line": "ceiling deep 64 1000 -"}, "request": "ceiling deep 64 1000 -", "expected": {"outcome": "error", "error": "bad-mode"}, "response": "ERR bad-mode"},
+  {"name": "bad_scan_mode", "origin": "README.md#wire-protocol", "input": {"line": "scan pull 1 1 1 1 1"}, "request": "scan pull 1 1 1 1 1", "expected": {"outcome": "error", "error": "bad-mode"}, "response": "ERR bad-mode"},
+  {"name": "group_missing_length", "origin": "README.md#wire-protocol", "input": {"line": "scan push 1 1 5 1"}, "request": "scan push 1 1 5 1", "expected": {"outcome": "error", "error": "missing-argument"}, "response": "ERR missing-argument"},
+  {"name": "zero_count", "origin": "README.md#wire-protocol", "input": {"line": "take 9 9 9 5 0 1"}, "request": "take 9 9 9 5 0 1", "expected": {"outcome": "error", "error": "zero-count"}, "response": "ERR zero-count"},
+  {"name": "unsorted", "origin": "README.md#wire-protocol", "input": {"line": "take 9 9 9 5 1 1 4 1 1"}, "request": "take 9 9 9 5 1 1 4 1 1", "expected": {"outcome": "error", "error": "unsorted"}, "response": "ERR unsorted"},
+  {"name": "too_many_rows", "origin": "README.md#wire-protocol", "input": {"line": "drain 9 9 9 1 10000000 1 2 1 1"}, "request": "drain 9 9 9 1 10000000 1 2 1 1", "expected": {"outcome": "error", "error": "too-many-rows"}, "response": "ERR too-many-rows"},
+  {"name": "unknown_op", "origin": "README.md#wire-protocol", "input": {"line": "window 1 2000 1 10 grow 4"}, "request": "window 1 2000 1 10 grow 4", "expected": {"outcome": "error", "error": "unknown-op"}, "response": "ERR unknown-op"},
+  {"name": "op_missing_argument", "origin": "README.md#wire-protocol", "input": {"line": "window 1 2000 1 10 observed"}, "request": "window 1 2000 1 10 observed", "expected": {"outcome": "error", "error": "missing-argument"}, "response": "ERR missing-argument"},
+  {"name": "parse_errors_before_clamp", "origin": "README.md#wire-protocol", "input": {"line": "window 1 2000 5 0 observed x"}, "request": "window 1 2000 5 0 observed x", "expected": {"outcome": "error", "error": "bad-number"}, "response": "ERR bad-number"},
+  {"name": "tabs_and_spaces", "origin": "README.md#wire-protocol", "input": {"line": "ceiling\tdepth  64\t\t1000   -"}, "request": "ceiling\tdepth  64\t\t1000   -", "expected": {"outcome": "ok", "ceiling": 936}, "response": "OK 936"},
+  {"name": "carriage_return", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 64 1000 -\r"}, "request": "ceiling depth 64 1000 -\r", "expected": {"outcome": "ok", "ceiling": 936}, "response": "OK 936"},
+  {"name": "leading_zeros", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 0064 0001000 -"}, "request": "ceiling depth 0064 0001000 -", "expected": {"outcome": "ok", "ceiling": 936}, "response": "OK 936"},
+  {"name": "max_number", "origin": "README.md#wire-protocol", "input": {"line": "ceiling depth 0 18446744073709551615 -"}, "request": "ceiling depth 0 18446744073709551615 -", "expected": {"outcome": "ok", "ceiling": 18446744073709551615}, "response": "OK 18446744073709551615"}
+ ]
+}

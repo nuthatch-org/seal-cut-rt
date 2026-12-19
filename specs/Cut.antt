@@ -1,0 +1,145 @@
+-- The cut rule shared by both seal paths (nuthatch `seal/src/cut.rs`, `CutScan`), the provisional
+-- floors beside it, and `take_sealable`'s frontier (`src/indexer.rs`).
+--
+-- The cut is the earliest of the row cut (`SEAL_DIRECT_BATCH` rows), the byte cut
+-- (`SEAL_DIRECT_BYTES` of row JSON) and the span cut (#1199), all anchored on the first row.
+
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub seal_direct_batch : ℕ
+seal_direct_batch = 20000
+
+abbrev pub seal_direct_bytes : ℕ
+seal_direct_bytes = 67108864
+
+abbrev pub seal_table_bytes_floor : ℕ
+seal_table_bytes_floor = 16777216
+
+abbrev pub seal_table_age_secs : ℕ
+seal_table_age_secs = 10800
+
+-- The width of `usize` on the only target, so `saturating_add` stops at `2 ^ 64 - 1`.
+abbrev pub usize_max : ℕ
+usize_max = 18446744073709551615
+
+pub record Scan : Type 0 where
+  pub frontier : ℕ
+  pub seal_span : ℕ
+  pub first : Option ℕ
+  pub rows : ℕ
+  pub bytes : ℕ
+  pub size_cut : Option ℕ
+
+-- A `Scan` from the struct's fields, in their order in `src/lib.rt`. Its model is this.
+abbrev pub scan_of :
+    (frontier seal_span : ℕ) (first : Option ℕ) (rows bytes : ℕ) (size_cut : Option ℕ) → Scan
+scan_of frontier seal_span first rows bytes size_cut = record {
+  frontier = frontier; seal_span = seal_span; first = first; rows = rows; bytes = bytes;
+  size_cut = size_cut }
+
+abbrev pub new_scan : (frontier seal_span : ℕ) → Scan
+new_scan frontier seal_span = scan_of frontier seal_span none 0 0 none
+
+abbrev pub is_some : Option ℕ → Bool
+is_some none = false
+is_some (some _) = true
+
+-- `first.saturating_add(seal_span.saturating_sub(1))`, once `frontier` has reached it.
+abbrev pub span_end_at : (frontier end : ℕ) → Option ℕ
+span_end_at frontier end = cond (leb end frontier) (some end) none
+
+abbrev pub span_end : (frontier seal_span first : ℕ) → Option ℕ
+span_end frontier seal_span first =
+    cond (eqb seal_span 0) none (span_end_at frontier (min (first + (seal_span - 1)) usize_max))
+
+-- Past either threshold, the size cut is the row's block.
+abbrev pub crosses : (rows bytes : ℕ) → Bool
+crosses rows bytes = leb seal_direct_batch rows || leb seal_direct_bytes bytes
+
+-- `push` once the row is counted: the first row's block, one more row, its JSON's length.
+abbrev pub first_or : Option ℕ → ℕ → ℕ
+first_or none block = block
+first_or (some f) _ = f
+
+abbrev pub counted : Scan → (json_len block : ℕ) → Scan
+counted s json_len block = record s {
+  first = some (first_or s.first block);
+  rows = s.rows + 1;
+  bytes = min (s.bytes + json_len) usize_max }
+
+abbrev pub push : Scan → (json_len block : ℕ) → Scan
+push s json_len block =
+    cond (is_some s.size_cut) s
+      (cond (crosses (counted s json_len block).rows (counted s json_len block).bytes)
+        (record (counted s json_len block) { size_cut = some block })
+        (counted s json_len block))
+
+-- `push`'s answer: `false` once no later row can move the cut.
+abbrev pub push_more : Scan → (json_len block : ℕ) → Bool
+push_more s json_len block =
+    cond (is_some s.size_cut) false
+      (not (crosses (counted s json_len block).rows (counted s json_len block).bytes))
+
+-- `push_at`: a row past a span end already known cannot move the cut, so it is not pushed.
+abbrev pub known_end : (frontier seal_span : ℕ) → Option ℕ → Option ℕ
+known_end _ _ none = none
+known_end frontier seal_span (some f) = span_end frontier seal_span f
+
+abbrev pub beyond : Option ℕ → ℕ → Bool
+beyond none _ = false
+beyond (some e) block = ltb e block
+
+abbrev pub past_span : Scan → ℕ → Bool
+past_span s block = beyond (known_end s.frontier s.seal_span s.first) block
+
+abbrev pub push_at : Scan → (json_len block : ℕ) → Scan
+push_at s json_len block = cond (past_span s block) s (push s json_len block)
+
+abbrev pub push_at_more : Scan → (json_len block : ℕ) → Bool
+push_at_more s json_len block = cond (past_span s block) false (push_more s json_len block)
+
+-- The earlier of two candidate cuts.
+abbrev pub earliest : Option ℕ → Option ℕ → Option ℕ
+earliest none e = e
+earliest (some s) none = some s
+earliest (some s) (some e) = some (min s e)
+
+abbrev pub cut_from : Scan → Option ℕ → Option ℕ
+cut_from s none = none
+cut_from s (some f) = earliest s.size_cut (span_end s.frontier s.seal_span f)
+
+abbrev pub cut : Scan → Option ℕ
+cut s = cut_from s s.first
+
+-- What every scan keeps: the row cut is taken at the row that reaches it, so the count never
+-- passes it, and a scan with no size cut is under both thresholds.
+abbrev pub NoCut : Option ℕ → (rows bytes : ℕ) → Type 0
+NoCut none rows bytes = (rows < seal_direct_batch) × (bytes < seal_direct_bytes)
+NoCut (some _) _ _ = Unit {0}
+
+abbrev pub Started : Option ℕ → (rows : ℕ) → Option ℕ → Type 0
+Started none rows size_cut = (rows ≡ 0) × (size_cut ≡ none)
+Started (some _) _ _ = Unit {0}
+
+abbrev pub ScanValid : Scan → Type 0
+ScanValid s = (s.rows ≤ seal_direct_batch) × NoCut s.size_cut s.rows s.bytes × Started s.first s.rows s.size_cut
+
+-- `take_sealable`'s frontier: the highest block both final and inside the range being sealed. Never
+-- the tail sentinel `u64::MAX` itself (#1199).
+abbrev pub frontier_of : (hold_from range_to : ℕ) → ℕ
+frontier_of hold_from range_to = min (hold_from - 1) range_to
+
+-- `aged` and `provisional`, with the rows reduced to their count, their JSON's total length and
+-- their oldest `block_timestamp` (#1150, #2084).
+abbrev pub aged : (oldest cut_time : Option ℕ) → Bool
+aged none _ = false
+aged (some _) none = false
+aged (some o) (some c) = leb seal_table_age_secs (c - o)
+
+abbrev pub provisional : (rows bytes floor : ℕ) (oldest cut_time : Option ℕ) → Bool
+provisional rows bytes floor oldest cut_time =
+    ltb rows floor && (ltb bytes seal_table_bytes_floor && not (aged oldest cut_time))

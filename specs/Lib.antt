@@ -1,0 +1,12 @@
+-- seal-cut-rt's specifications: an executable AnTT model of each piece of Nuthatch logic that
+-- `src/lib.rt` implements. A contract there states that its function computes this model; the
+-- theorems in `lemmas/` state what the model guarantees.
+
+pub mod Window
+pub mod Finality
+pub mod Cut
+pub mod Lemmas
+
+pub from Window use *
+pub from Finality use *
+pub from Cut use *

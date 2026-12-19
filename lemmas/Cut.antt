@@ -1,0 +1,102 @@
+-- What the cut rule guarantees. The span cut never reaches past the frontier (#1199), the cut is
+-- the earliest candidate, a cut once found stays found, and a scan stays under the thresholds it
+-- has not crossed. With `take_sealable`'s frontier, the cut never enters the tail that the next
+-- window asks for again (#1144).
+
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.seal_cut.specs.Cut use
+    Scan, ScanValid, aged, cut, earliest, frontier_of, new_scan, past_span, provisional, push,
+    push_at, push_at_more, push_more, seal_direct_batch, seal_table_bytes_floor, span_end, usize_max
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- #1199: the span cut fires only once the frontier has reached it, so it is never past it.
+pub span_end_within_frontier : (frontier seal_span first e : ℕ)
+    → span_end frontier seal_span first ≡ some e → e ≤ frontier
+span_end_within_frontier frontier seal_span first e known = grind
+
+pub span_end_not_before_first : (frontier seal_span first e : ℕ) → first ≤ usize_max
+    → span_end frontier seal_span first ≡ some e → first ≤ e
+span_end_not_before_first frontier seal_span first e small known = grind
+
+-- The cut is the earliest candidate: at or before the size cut, and at or before the span end.
+pub cut_at_or_before_size_cut : (s : Scan) (c x : ℕ) → s.size_cut ≡ some x → cut s ≡ some c → c ≤ x
+cut_at_or_before_size_cut s c x sized found = grind
+
+-- Without a size cut, the cut is the span cut, and so within the frontier (#1199).
+pub cut_within_frontier : (s : Scan) (c : ℕ) → s.size_cut ≡ none → cut s ≡ some c → c ≤ s.frontier
+cut_within_frontier s c unsized found = grind
+
+-- #1144: with every pushed row below `hold_from` and the frontier below it too, so is the cut.
+pub cut_below : (s : Scan) (c hold : ℕ) → s.frontier < hold
+    → ((x : ℕ) → s.size_cut ≡ some x → x < hold) → cut s ≡ some c → c < hold
+cut_below s c hold low rows found = grind
+
+-- `take_sealable`'s frontier is below `hold_from` whenever a row is: `hold_from - 1`, or less.
+pub frontier_below_hold : (hold range_to block : ℕ) → block < hold → frontier_of hold range_to < hold
+frontier_below_hold hold range_to block below = grind
+
+-- Once the size cut is known, a push changes nothing and asks for no more rows.
+pub push_settled : (s : Scan) (len block x : ℕ) → s.size_cut ≡ some x
+    → (push s len block ≡ s) × (push_more s len block ≡ false)
+push_settled s len block x sized = grind
+
+-- So the cut, once the size cut is known, never moves again.
+pub cut_settled : (s : Scan) (len block x : ℕ) → s.size_cut ≡ some x → cut (push s len block) ≡ cut s
+cut_settled s len block x sized = grind
+
+pub push_keeps_settings : (s : Scan) (len block : ℕ)
+    → ((push s len block).frontier ≡ s.frontier) × ((push s len block).seal_span ≡ s.seal_span)
+push_keeps_settings s len block = grind
+
+-- The first row anchors every candidate, and it never moves once set.
+pub push_keeps_first : (s : Scan) (len block f : ℕ) → s.first ≡ some f → (push s len block).first ≡ some f
+push_keeps_first s len block f anchored = grind
+
+pub push_sets_first : (s : Scan) (len block : ℕ) → s.size_cut ≡ none → s.first ≡ none
+    → (push s len block).first ≡ some block
+push_sets_first s len block unsized fresh = grind
+
+-- The size cut is the block of the row that crosses a threshold, and that push asks for no more.
+pub push_cuts_at_its_block : (s : Scan) (len block c : ℕ) → s.size_cut ≡ none
+    → (push s len block).size_cut ≡ some c → (c ≡ block) × (push_more s len block ≡ false)
+push_cuts_at_its_block s len block c unsized cut_now = grind
+
+pub push_more_means_no_cut : (s : Scan) (len block : ℕ) → push_more s len block ≡ true
+    → (push s len block).size_cut ≡ none
+push_more_means_no_cut s len block more = grind
+
+-- Rows are counted one at a time, and never past the row threshold.
+pub push_counts : (s : Scan) (len block : ℕ) → ScanValid s
+    → (s.rows ≤ (push s len block).rows) × ((push s len block).rows ≤ s.rows + 1)
+      × ((push s len block).rows ≤ seal_direct_batch)
+push_counts s len block v = grind
+
+pub new_scan_valid : (frontier seal_span : ℕ) → ScanValid (new_scan frontier seal_span)
+new_scan_valid frontier seal_span = grind
+
+pub push_valid : (s : Scan) (len block : ℕ) → ScanValid s → ScanValid (push s len block)
+push_valid s len block v = grind
+
+-- `push_at`: a row past a span end already known is not pushed, and stops the scan.
+pub push_at_past_span : (s : Scan) (len block : ℕ) → past_span s block ≡ true
+    → (push_at s len block ≡ s) × (push_at_more s len block ≡ false)
+push_at_past_span s len block past = grind
+
+pub push_at_valid : (s : Scan) (len block : ℕ) → ScanValid s → ScanValid (push_at s len block)
+push_at_valid s len block v = grind
+
+pub push_at_cuts_at_its_block : (s : Scan) (len block c : ℕ) → s.size_cut ≡ none
+    → (push_at s len block).size_cut ≡ some c → c ≡ block
+push_at_cuts_at_its_block s len block c unsized cut_now = grind
+
+pub push_at_keeps_settings : (s : Scan) (len block : ℕ)
+    → ((push_at s len block).frontier ≡ s.frontier) × ((push_at s len block).seal_span ≡ s.seal_span)
+push_at_keeps_settings s len block = grind
+
+-- The provisional floors: a provisional tail is under all three at once (#1150, #2084).
+pub provisional_under_floors : (rows bytes floor : ℕ) (oldest cut_time : Option ℕ)
+    → provisional rows bytes floor oldest cut_time ≡ true
+    → (rows < floor) × (bytes < seal_table_bytes_floor) × (aged oldest cut_time ≡ false)
+provisional_under_floors rows bytes floor oldest cut_time held = grind

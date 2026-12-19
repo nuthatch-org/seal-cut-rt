@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Builds src/ and proves every contract against specs/, lemmas/ and proofs/.
+rattle_library(
+    name = "seal_cut",
+    deps = ["@rattle//library/std"],
+)

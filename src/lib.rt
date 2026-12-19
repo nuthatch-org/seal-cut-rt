@@ -1,0 +1,1283 @@
+//! seal-cut-rt: Nuthatch's Seal-Cut, AdaptiveWindow and reorg/finality rollback decision, proved.
+//!
+//! Each kernel function below is `#[total]` and its contract says it computes the executable model of
+//! the same name in `specs/` (`specs/Cut.antt`, `specs/Window.antt`, `specs/Finality.antt`); the
+//! theorems in `lemmas/` say what those models guarantee (bounds, monotonicity, rollback safety). The
+//! code mirrors Nuthatch at commit 634cc121 statement for statement where Rattle allows:
+//!
+//! - `CutScan`, `aged`, `provisional`: `seal/src/cut.rs`;
+//! - `take_sealable`, `drain_all_sealable`: `src/indexer.rs`, over run-length groups of rows;
+//! - `AdaptiveWindow`: `src/chunker.rs`;
+//! - `seal_ceiling`: `core/src/window.rs`; `rollback_plan`: `core/src/cursor.rs`'s `rollback_reorg`.
+//!
+//! `serve` is the stdin/stdout oracle (README.md, "Wire protocol"). It uses no FFI: only `std::io`'s
+//! `read` and `write` system calls, so `IsCompiledFrom` covers the whole binary.
+//!
+//! `usize` is 64 bits on the only target, so the row counts and JSON lengths that are `usize` in
+//! Nuthatch are `u64` here and saturate at the same value.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use std::io;
+use std::marker::Model;
+
+/// `u64::MAX`, also `usize::MAX` on the target.
+pub const WORD_MAX: u64 = 18_446_744_073_709_551_615;
+
+pub const SEAL_DIRECT_BATCH: u64 = 20_000;
+pub const SEAL_DIRECT_BYTES: u64 = 64 * 1024 * 1024;
+pub const SEAL_TABLE_BYTES_FLOOR: u64 = 16 * 1024 * 1024;
+pub const SEAL_TABLE_AGE_SECS: u64 = 3 * 60 * 60;
+
+pub const RECOVERY_STREAK: u32 = 4;
+pub const MAX_RECOVERY_STREAK: u32 = 64;
+
+/// The longest request line, in bytes, before its `\n`.
+pub const MAX_LINE: usize = 4_194_304;
+/// The most rows one request's groups may stand for.
+pub const MAX_ROWS: u64 = 10_000_000;
+
+// ---- Arithmetic ---------------------------------------------------------------------------------
+
+/// `a.saturating_add(b)`.
+#[total]
+pub fn add_sat(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.saturated (a + b) }
+{
+    if a > WORD_MAX - b {
+        return WORD_MAX;
+    }
+    a + b
+}
+
+/// `x.saturating_mul(k)`.
+#[total]
+pub fn mul_sat(x: u64, k: u64) -> u64
+    ensures { result ≡ specs.saturated (x * k) }
+{
+    if k == 0 {
+        return 0;
+    }
+    if x > WORD_MAX / k {
+        return WORD_MAX;
+    }
+    x * k
+}
+
+/// `Ord::clamp`, with its panic ruled out by the caller.
+#[total]
+pub fn clamp(x: u64, lo: u64, hi: u64) -> u64
+    requires { lo ≤ hi }
+    ensures { result ≡ specs.clamp x lo hi }
+    ensures within { lo ≤ result × result ≤ hi }
+{
+    if x < lo {
+        return lo;
+    }
+    if hi < x {
+        return hi;
+    }
+    x
+}
+
+/// `Option::unwrap_or`.
+#[total]
+pub fn or_else(value: Option<u64>, default: u64) -> u64
+    ensures { result ≡ specs.or_else value default }
+{
+    match value {
+        Some(v) => v,
+        None => default,
+    }
+}
+
+// ---- Finality: seal_ceiling ---------------------------------------------------------------------
+
+/// How a chain decides a block is final enough to seal.
+#[derive(Clone, Copy)]
+pub enum Finality {
+    /// Seal blocks at least this many behind the tip.
+    Depth(u64),
+    /// Prefer the node's `finalized` tag; fall back to a depth when it is missing or implausible.
+    FinalizedTag { fallback_depth: u64 },
+}
+
+#[total]
+pub fn seal_ceiling_depth(depth: u64, tip: u64) -> u64
+    ensures { result ≡ specs.ceiling_depth depth tip }
+    ensures bounded { result ≤ tip }
+{
+    tip.saturating_sub(depth)
+}
+
+/// A tag at or past the tip is what an endpoint aliasing `finalized` to `latest` answers (#1667).
+#[total]
+pub fn seal_ceiling_tag(fallback_depth: u64, tip: u64, finalized_tag: Option<u64>) -> u64
+    ensures { result ≡ specs.ceiling_tag fallback_depth tip finalized_tag }
+    ensures bounded { result ≤ tip }
+{
+    match finalized_tag {
+        Some(n) => {
+            if n < tip {
+                return n;
+            }
+            tip.saturating_sub(fallback_depth)
+        }
+        None => tip.saturating_sub(fallback_depth),
+    }
+}
+
+/// The highest block safe to seal under `finality`. Never the tip's successor, and never past it.
+#[total]
+pub fn seal_ceiling(finality: Finality, tip: u64, finalized_tag: Option<u64>) -> u64
+    ensures bounded { result ≤ tip }
+{
+    match finality {
+        Finality::Depth(d) => seal_ceiling_depth(d, tip),
+        Finality::FinalizedTag { fallback_depth } => seal_ceiling_tag(fallback_depth, tip, finalized_tag),
+    }
+}
+
+// ---- Finality: the reorg rollback decision ------------------------------------------------------
+
+pub const PLAN_NOOP: u8 = 0;
+pub const PLAN_REWIND: u8 = 1;
+pub const PLAN_TERMINAL: u8 = 2;
+/// The noop whose `ancestor + 1` overflows, where Nuthatch's debug and test builds panic.
+pub const PLAN_OVERFLOW: u8 = 3;
+
+/// What `rollback_reorg` decides. `resume` is 0 for the terminal and overflow kinds.
+#[derive(Clone, Copy)]
+#[total]
+pub struct RollbackPlan {
+    pub kind: u8,
+    pub resume: u64,
+    pub ancestor: u64,
+    pub last_indexed: u64,
+    pub sealed_through: u64,
+    pub deepest: bool,
+}
+
+impl Model for RollbackPlan {
+    ghost Value = { specs.Plan };
+    ghost RollbackPlan = {
+        λ kind resume ancestor last_indexed sealed_through deepest.
+            specs.plan_of kind resume ancestor last_indexed sealed_through deepest
+    };
+}
+
+#[total]
+fn decide(deepest: bool, ancestor: u64, last_indexed: u64, sealed_through: u64) -> RollbackPlan
+    ensures { result ≡ specs.decide deepest ancestor last_indexed sealed_through }
+{
+    let mut plan = RollbackPlan { kind: PLAN_NOOP, resume: 0, ancestor, last_indexed, sealed_through, deepest };
+    if last_indexed <= ancestor {
+        if ancestor == WORD_MAX {
+            plan.kind = PLAN_OVERFLOW;
+            return plan;
+        }
+        plan.resume = ancestor + 1;
+        return plan;
+    }
+    if ancestor < sealed_through {
+        plan.kind = PLAN_TERMINAL;
+        return plan;
+    }
+    plan.kind = PLAN_REWIND;
+    plan.resume = ancestor + 1;
+    plan
+}
+
+/// `rollback_reorg(nest, ancestor)` with the nest's start, last-indexed and sealed-through meta
+/// values. A rewind never resumes at or below the sealed watermark, and never below the origin.
+#[total]
+pub fn rollback_plan(
+    ancestor: u64,
+    start_block: Option<u64>,
+    last_block: Option<u64>,
+    sealed_through: Option<u64>,
+) -> RollbackPlan
+    ensures { result ≡ specs.rollback ancestor start_block last_block sealed_through }
+{
+    let deepest = ancestor == 0;
+    let ancestor = ancestor.max(or_else(start_block, 0).saturating_sub(1));
+    let last_indexed = or_else(last_block, ancestor);
+    decide(deepest, ancestor, last_indexed, or_else(sealed_through, 0))
+}
+
+// ---- Seal-Cut -----------------------------------------------------------------------------------
+
+/// The cut rule shared by both seal paths: the earliest of the row, byte and span cuts.
+#[derive(Clone, Copy)]
+#[total]
+pub struct CutScan {
+    pub frontier: u64,
+    pub seal_span: u64,
+    pub first: Option<u64>,
+    pub rows: u64,
+    pub bytes: u64,
+    pub size_cut: Option<u64>,
+    ghost valid: { specs.ScanValid (specs.scan_of frontier seal_span first rows bytes size_cut) },
+}
+
+impl Model for CutScan {
+    ghost Value = { specs.Scan };
+    ghost CutScan = {
+        λ frontier seal_span first rows bytes size_cut. specs.scan_of frontier seal_span first rows bytes size_cut
+    };
+}
+
+#[total]
+fn first_or(first: Option<u64>, block: u64) -> u64
+    ensures { result ≡ specs.first_or first block }
+{
+    match first {
+        Some(f) => f,
+        None => block,
+    }
+}
+
+#[total]
+fn crosses(rows: u64, bytes: u64) -> bool
+    ensures { result ≡ specs.crosses rows bytes }
+{
+    rows >= SEAL_DIRECT_BATCH || bytes >= SEAL_DIRECT_BYTES
+}
+
+/// `first.saturating_add(seal_span.saturating_sub(1))`, once `frontier` has reached it (#1199).
+#[total]
+fn span_end(frontier: u64, seal_span: u64, first: u64) -> Option<u64>
+    ensures { result ≡ specs.span_end frontier seal_span first }
+{
+    if seal_span == 0 {
+        return None;
+    }
+    let end = add_sat(first, seal_span - 1);
+    if end <= frontier {
+        return Some(end);
+    }
+    None
+}
+
+#[total]
+fn known_end(frontier: u64, seal_span: u64, first: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.known_end frontier seal_span first }
+{
+    match first {
+        Some(f) => span_end(frontier, seal_span, f),
+        None => None,
+    }
+}
+
+#[total]
+fn beyond(end: Option<u64>, block: u64) -> bool
+    ensures { result ≡ specs.beyond end block }
+{
+    match end {
+        Some(e) => e < block,
+        None => false,
+    }
+}
+
+#[total]
+fn earliest(size_cut: Option<u64>, span_cut: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.earliest size_cut span_cut }
+{
+    match size_cut {
+        Some(s) => match span_cut {
+            Some(e) => Some(s.min(e)),
+            None => Some(s),
+        },
+        None => span_cut,
+    }
+}
+
+impl CutScan {
+    #[total]
+    pub fn new(frontier: u64, seal_span: u64) -> CutScan
+        ensures { result ≡ specs.new_scan frontier seal_span }
+    {
+        CutScan { frontier, seal_span, first: None, rows: 0, bytes: 0, size_cut: None }
+    }
+
+    /// The next row; `false` once no later row can move the cut.
+    #[total]
+    pub fn push(&mut self, json_len: u64, block: u64) -> bool
+        ensures model { self.new ≡ specs.push self.old json_len block }
+        ensures { result ≡ specs.push_more self.old json_len block }
+    {
+        if self.size_cut.is_some() {
+            return false;
+        }
+        self.first = Some(first_or(self.first, block));
+        self.rows += 1;
+        self.bytes = add_sat(self.bytes, json_len);
+        if crosses(self.rows, self.bytes) {
+            self.size_cut = Some(block);
+            return false;
+        }
+        true
+    }
+
+    /// `push` for a caller that holds each row's block: stops at the first row past a known span end.
+    #[total]
+    pub fn push_at(&mut self, json_len: u64, block: u64) -> bool
+        ensures model { self.new ≡ specs.push_at self.old json_len block }
+        ensures { result ≡ specs.push_at_more self.old json_len block }
+    {
+        if beyond(known_end(self.frontier, self.seal_span, self.first), block) {
+            return false;
+        }
+        self.push(json_len, block)
+    }
+
+    #[total]
+    pub fn cut(&self) -> Option<u64>
+        ensures { result ≡ specs.cut self.now }
+    {
+        match self.first {
+            Some(f) => earliest(self.size_cut, span_end(self.frontier, self.seal_span, f)),
+            None => None,
+        }
+    }
+}
+
+/// `aged`, with the rows' oldest `block_timestamp` already taken.
+#[total]
+pub fn aged(oldest: Option<u64>, cut_time: Option<u64>) -> bool
+    ensures { result ≡ specs.aged oldest cut_time }
+{
+    match oldest {
+        Some(o) => match cut_time {
+            Some(c) => c.saturating_sub(o) >= SEAL_TABLE_AGE_SECS,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// `provisional`, with the rows reduced to their count and their JSON's total length (#1150, #2084).
+#[total]
+pub fn provisional(rows: u64, bytes: u64, floor: u64, oldest: Option<u64>, cut_time: Option<u64>) -> bool
+    ensures { result ≡ specs.provisional rows bytes floor oldest cut_time }
+{
+    rows < floor && bytes < SEAL_TABLE_BYTES_FLOOR && !aged(oldest, cut_time)
+}
+
+/// One `take_sealable`: the cut, the rows it takes, and the group the buffer now starts at.
+#[derive(Clone, Copy)]
+pub struct Taken {
+    pub cut: u64,
+    pub rows: u64,
+    pub next: usize,
+}
+
+/// `take_sealable` over a buffer of rows sorted by block, given as run-length groups: `counts[i]`
+/// rows at `blocks[i]`, each with `lens[i]` bytes of JSON, starting at group `start`. A cut takes
+/// every row at or below it, so the buffer always starts at a group boundary.
+///
+/// The cut is below `hold_from`: the tail that may still reorg is never sealed (#1144).
+#[total]
+pub fn take_sealable(
+    blocks: &[u64],
+    counts: &[u64],
+    lens: &[u64],
+    start: usize,
+    hold_from: u64,
+    range_to: u64,
+    seal_span: u64,
+) -> Option<Taken>
+    requires same_length { length counts.now ≡ length blocks.now × length lens.now ≡ length blocks.now }
+    ensures held_back { (t : _) → result ≡ Some t → t.cut < hold_from }
+    ensures advances { (t : _) → result ≡ Some t → start < t.next × t.next ≤ length blocks.now }
+{
+    let n = blocks.len();
+    if start >= n {
+        return None;
+    }
+    if blocks[start] >= hold_from {
+        return None;
+    }
+    let frontier = hold_from.saturating_sub(1).min(range_to);
+    let mut scan = CutScan::new(frontier, seal_span);
+    let mut stopped = false;
+    let mut group = start;
+    while !stopped && group < n && blocks[group] < hold_from {
+        let mut row = 0;
+        while !stopped && row < counts[group] {
+            if !scan.push_at(lens[group], blocks[group]) {
+                stopped = true;
+            }
+            row += 1;
+        }
+        group += 1;
+    }
+    let cut = match scan.cut() {
+        Some(c) => c,
+        None => return None,
+    };
+    let mut next = start;
+    let mut rows = 0;
+    while next < n && blocks[next] <= cut {
+        rows = add_sat(rows, counts[next]);
+        next += 1;
+    }
+    Some(Taken { cut, rows, next })
+}
+
+// ---- AdaptiveWindow -----------------------------------------------------------------------------
+
+/// The `eth_getLogs` block-range controller. Its invariant is `specs.Valid`: in particular
+/// `1 ≤ min ≤ window ≤ max ≤ hard_max`, so no step overflows or hands `clamp` a `min > max`.
+#[derive(Clone, Copy)]
+#[total]
+pub struct AdaptiveWindow {
+    window: u64,
+    target: u64,
+    min: u64,
+    max: u64,
+    served_whole: u64,
+    hard_max: u64,
+    learned: Option<u64>,
+    whole_streak: u32,
+    streak_needed: u32,
+    probing: bool,
+    halved: bool,
+    ghost valid: {
+        specs.Valid (specs.window_of window target min max served_whole hard_max learned whole_streak
+            streak_needed probing halved)
+    },
+}
+
+impl Model for AdaptiveWindow {
+    ghost Value = { specs.Window };
+    ghost AdaptiveWindow = {
+        λ window target min max served_whole hard_max learned whole_streak streak_needed probing halved.
+            specs.window_of window target min max served_whole hard_max learned whole_streak streak_needed
+                probing halved
+    };
+}
+
+/// `observed`'s next width: 4x on an empty range, else proportional, damped to 4x either way. The
+/// `u128` product cannot overflow (`specs.Lemmas.Window.mul_below`); the cast keeps the low 64 bits.
+#[total]
+fn next_window(window: u64, target: u64, logs: u64) -> u64
+    requires { 1 ≤ window }
+    ensures { result ≡ specs.next_window window target logs }
+{
+    if logs == 0 {
+        return mul_sat(window, 4);
+    }
+    let scaled = (window as u128 * target as u128 / logs as u128) as u64;
+    clamp(scaled, (window / 4).max(1), mul_sat(window, 4))
+}
+
+/// Never more than one 4x step past a width served whole (#672).
+#[total]
+fn evidence_ceiling(served_whole: u64, max: u64) -> u64
+    ensures { result ≡ specs.evidence_ceiling served_whole max }
+{
+    if served_whole == 0 {
+        return max;
+    }
+    mul_sat(served_whole, 4).min(max)
+}
+
+#[total]
+fn doubled(max: u64, hard_max: u64) -> u64
+    ensures { result ≡ specs.doubled max hard_max }
+{
+    mul_sat(max, 2).min(hard_max)
+}
+
+/// The lesson moves only when recovery climbs past it (#1170).
+#[total]
+fn learned_after(learned: Option<u64>, max: u64, hard_max: u64) -> Option<u64>
+    ensures { result ≡ specs.learned_after learned max hard_max }
+{
+    match learned {
+        Some(l) => {
+            if max <= l {
+                return Some(l);
+            }
+        }
+        None => {}
+    }
+    if max < hard_max {
+        return Some(max);
+    }
+    None
+}
+
+#[total]
+fn lesson(learned: Option<u64>, width: u64) -> u64
+    ensures { result ≡ specs.lesson learned width }
+{
+    match learned {
+        Some(l) => l.min(width),
+        None => width,
+    }
+}
+
+#[total]
+fn capped(learned: Option<u64>, hard_max: u64) -> u64
+    ensures { result ≡ specs.capped learned hard_max }
+{
+    match learned {
+        Some(l) => l.min(hard_max),
+        None => hard_max,
+    }
+}
+
+impl AdaptiveWindow {
+    /// `AdaptiveWindow::new`. Nuthatch's `clamp` panics unless `max(min, 1) ≤ max`; here that is the
+    /// caller's obligation, and the oracle answers `PANIC clamp` instead of calling this.
+    #[total]
+    pub fn new(initial: u64, target: u64, min: u64, max: u64) -> AdaptiveWindow
+        requires { min ≤ max × 1 ≤ max }
+        ensures { result ≡ specs.start initial target min max }
+    {
+        let least = min.max(1);
+        AdaptiveWindow {
+            window: clamp(initial, least, max),
+            target: target.max(1),
+            min: least,
+            max,
+            served_whole: 0,
+            hard_max: max,
+            learned: None,
+            whole_streak: 0,
+            streak_needed: RECOVERY_STREAK,
+            probing: false,
+            halved: false,
+        }
+    }
+
+    #[total]
+    pub fn window(&self) -> u64
+        ensures { result ≡ self.now.window }
+        ensures bounds { self.now.least ≤ result × result ≤ self.now.most }
+    {
+        self.window
+    }
+
+    #[total]
+    pub fn ceiling(&self) -> u64
+        ensures { result ≡ self.now.most }
+    {
+        self.max
+    }
+
+    #[total]
+    pub fn observed(&mut self, logs: u64)
+        ensures { self.new ≡ specs.observed self.old logs }
+    {
+        let next = next_window(self.window, self.target, logs);
+        let ceiling = evidence_ceiling(self.served_whole, self.max);
+        self.window = clamp(next, self.min, ceiling.max(self.min));
+    }
+
+    /// Exactly at the lowered ceiling counts toward recovery (#1170); a full streak doubles it.
+    #[total]
+    pub fn served_whole(&mut self, width: u64)
+        ensures { self.new ≡ specs.served_whole self.old width }
+    {
+        self.served_whole = self.served_whole.max(width);
+        if self.max >= self.hard_max {
+            return;
+        }
+        if width != self.max {
+            return;
+        }
+        if self.whole_streak + 1 < self.streak_needed {
+            self.whole_streak += 1;
+            return;
+        }
+        if self.probing {
+            self.streak_needed = RECOVERY_STREAK;
+        }
+        self.probing = true;
+        self.max = doubled(self.max, self.hard_max);
+        self.learned = learned_after(self.learned, self.max, self.hard_max);
+        self.whole_streak = 0;
+    }
+
+    /// A refusal: the ceiling drops to what came back whole (#672), the count restarts (#1170), and a
+    /// refused recovery waits twice as long next time (#1787).
+    #[total]
+    pub fn served_by_splitting(&mut self, narrowest_served: u64)
+        ensures { self.new ≡ specs.served_by_splitting self.old narrowest_served }
+    {
+        let w = narrowest_served.max(self.min);
+        self.max = self.max.min(w);
+        self.window = self.window.min(self.max);
+        self.learned = Some(lesson(self.learned, w));
+        self.whole_streak = 0;
+        if self.probing {
+            self.streak_needed = (self.streak_needed * 2).min(MAX_RECOVERY_STREAK);
+            self.probing = false;
+        }
+    }
+
+    #[total]
+    pub fn too_large(&mut self)
+        ensures { self.new ≡ specs.too_large self.old }
+    {
+        self.window = (self.window / 2).max(self.min);
+        self.whole_streak = 0;
+        self.halved = true;
+    }
+
+    /// A tip loop's window came back (#2700).
+    #[total]
+    pub fn served(&mut self, width: u64)
+        ensures { self.new ≡ specs.served self.old width }
+    {
+        if !self.halved {
+            self.served_whole(width);
+            return;
+        }
+        if width == self.window {
+            self.halved = false;
+            self.served_by_splitting(width);
+        }
+    }
+
+    /// The configured ceiling moves; a refusal's lesson is re-applied beneath it (#458, #1170).
+    #[total]
+    pub fn set_max(&mut self, max: u64)
+        ensures { self.new ≡ specs.set_max self.old max }
+    {
+        self.hard_max = max.max(self.min);
+        self.max = capped(self.learned, self.hard_max);
+        self.window = self.window.min(self.max);
+    }
+
+    #[total]
+    pub fn capped_at(mut self, ceiling: Option<u64>) -> AdaptiveWindow
+        ensures { result ≡ specs.capped_at self ceiling }
+    {
+        match ceiling {
+            Some(c) => {
+                let cap = c.min(self.hard_max);
+                self.set_max(cap);
+            }
+            None => {}
+        }
+        self
+    }
+}
+
+// ---- The wire protocol --------------------------------------------------------------------------
+//
+// Everything below runs the kernel on one request line and prints its answer. It is `never_panics`
+// but not `total`: `serve` loops until its input ends.
+
+const ERR_UNKNOWN_COMMAND: u8 = 0;
+const ERR_MISSING_ARGUMENT: u8 = 1;
+const ERR_BAD_NUMBER: u8 = 2;
+const ERR_TRAILING_ARGUMENT: u8 = 3;
+const ERR_BAD_MODE: u8 = 4;
+const ERR_ZERO_COUNT: u8 = 5;
+const ERR_TOO_MANY_ROWS: u8 = 6;
+const ERR_UNSORTED: u8 = 7;
+const ERR_UNKNOWN_OP: u8 = 8;
+
+/// What a request answers when it is not `OK`.
+#[derive(Clone, Copy)]
+enum Fail {
+    Err(u8),
+    PanicOverflow,
+    PanicClamp,
+    PanicNontermination,
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut n = value;
+    loop {
+        digits[k] = b'0' + (n % 10) as u8;
+        k += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+fn put_opt(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(v) => put_u64(out, v),
+        None => out.push(b'-'),
+    }
+}
+
+fn put_bit(out: &mut Vec<u8>, bit: bool) {
+    if bit {
+        out.push(b'1');
+    } else {
+        out.push(b'0');
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+/// The tokens of a line, split on spaces and tabs, after any one trailing `\r` is dropped.
+struct Args<'a> {
+    line: &'a [u8],
+    pos: usize,
+    /// The current token is `line[start..end]`.
+    start: usize,
+    end: usize,
+}
+
+impl<'a> Args<'a> {
+    fn new(line: &'a [u8]) -> Args<'a> {
+        let mut len = line.len();
+        if len > 0 && line[len - 1] == b'\r' {
+            len -= 1;
+        }
+        Args { line: line.split_at(len).0, pos: 0, start: 0, end: 0 }
+    }
+
+    /// Moves to the next token; `false` at the end of the line.
+    fn advance(&mut self) -> bool {
+        while self.pos < self.line.len() && is_space(self.line[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == self.line.len() {
+            return false;
+        }
+        self.start = self.pos;
+        while self.pos < self.line.len() && !is_space(self.line[self.pos]) {
+            self.pos += 1;
+        }
+        self.end = self.pos;
+        true
+    }
+
+    fn more(&self) -> bool {
+        let mut p = self.pos;
+        while p < self.line.len() && is_space(self.line[p]) {
+            p += 1;
+        }
+        p < self.line.len()
+    }
+
+    /// Whether the current token is exactly `word`.
+    fn is(&self, word: &[u8]) -> bool {
+        if self.end - self.start != word.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < word.len() {
+            if self.line[self.start + i] != word[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn word(&mut self) -> Result<(), Fail> {
+        if self.advance() {
+            return Ok(());
+        }
+        Err(Fail::Err(ERR_MISSING_ARGUMENT))
+    }
+
+    /// The current token as decimal digits, at most `u64::MAX`.
+    fn parse(&self) -> Result<u64, Fail> {
+        let mut value: u64 = 0;
+        let mut i = self.start;
+        while i < self.end {
+            let b = self.line[i];
+            if b < b'0' || b > b'9' {
+                return Err(Fail::Err(ERR_BAD_NUMBER));
+            }
+            let digit = (b - b'0') as u64;
+            if value > 1_844_674_407_370_955_161 || (value == 1_844_674_407_370_955_161 && digit > 5) {
+                return Err(Fail::Err(ERR_BAD_NUMBER));
+            }
+            value = value * 10 + digit;
+            i += 1;
+        }
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<u64, Fail> {
+        self.word()?;
+        self.parse()
+    }
+
+    /// A number, or `-` for none.
+    fn option(&mut self) -> Result<Option<u64>, Fail> {
+        self.word()?;
+        if self.is(b"-") {
+            return Ok(None);
+        }
+        Ok(Some(self.parse()?))
+    }
+
+    fn done(&self) -> Result<(), Fail> {
+        if self.more() {
+            return Err(Fail::Err(ERR_TRAILING_ARGUMENT));
+        }
+        Ok(())
+    }
+}
+
+/// `(block, count, json_len)` groups, each standing for `count` rows.
+struct Groups {
+    blocks: Vec<u64>,
+    counts: Vec<u64>,
+    lens: Vec<u64>,
+}
+
+fn groups(args: &mut Args, sorted: bool) -> Result<Groups, Fail> {
+    let mut g = Groups { blocks: Vec::new(), counts: Vec::new(), lens: Vec::new() };
+    let mut total: u64 = 0;
+    let mut last: Option<u64> = None;
+    while args.more() {
+        let block = args.number()?;
+        let count = args.number()?;
+        let len = args.number()?;
+        if count == 0 {
+            return Err(Fail::Err(ERR_ZERO_COUNT));
+        }
+        total = add_sat(total, count);
+        if total > MAX_ROWS {
+            return Err(Fail::Err(ERR_TOO_MANY_ROWS));
+        }
+        if sorted {
+            match last {
+                Some(l) => {
+                    if block < l {
+                        return Err(Fail::Err(ERR_UNSORTED));
+                    }
+                }
+                None => {}
+            }
+        }
+        last = Some(block);
+        g.blocks.push(block);
+        g.counts.push(count);
+        g.lens.push(len);
+    }
+    Ok(g)
+}
+
+fn ceiling(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    args.word()?;
+    let depth_mode = args.is(b"depth");
+    let tag_mode = args.is(b"tag");
+    let depth = args.number()?;
+    let tip = args.number()?;
+    let tag = args.option()?;
+    args.done()?;
+    let finality = if depth_mode {
+        Finality::Depth(depth)
+    } else if tag_mode {
+        Finality::FinalizedTag { fallback_depth: depth }
+    } else {
+        return Err(Fail::Err(ERR_BAD_MODE));
+    };
+    put_u64(out, seal_ceiling(finality, tip, tag));
+    Ok(())
+}
+
+fn rollback(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    let ancestor = args.number()?;
+    let start = args.option()?;
+    let last = args.option()?;
+    let sealed = args.option()?;
+    args.done()?;
+    let plan = rollback_plan(ancestor, start, last, sealed);
+    if plan.kind == PLAN_OVERFLOW {
+        return Err(Fail::PanicOverflow);
+    }
+    if plan.kind == PLAN_NOOP {
+        put(out, b"noop ");
+        put_u64(out, plan.resume);
+    } else if plan.kind == PLAN_REWIND {
+        put(out, b"rewind ");
+        put_u64(out, plan.resume);
+        out.push(b' ');
+        put_u64(out, plan.last_indexed);
+    } else {
+        put(out, b"terminal ");
+        if plan.deepest {
+            put(out, b"deepest ");
+        } else {
+            put(out, b"reorg ");
+        }
+        put_u64(out, plan.ancestor);
+        out.push(b' ');
+        put_u64(out, plan.sealed_through);
+    }
+    Ok(())
+}
+
+fn provisional_command(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    let rows = args.number()?;
+    let bytes = args.number()?;
+    let floor = args.number()?;
+    let oldest = args.option()?;
+    let cut_time = args.option()?;
+    args.done()?;
+    if provisional(rows, bytes, floor, oldest, cut_time) {
+        put(out, b"provisional");
+    } else {
+        put(out, b"final");
+    }
+    Ok(())
+}
+
+fn scan(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    args.word()?;
+    let push_mode = args.is(b"push");
+    let at_mode = args.is(b"at");
+    let frontier = args.number()?;
+    let span = args.number()?;
+    if !push_mode && !at_mode {
+        return Err(Fail::Err(ERR_BAD_MODE));
+    }
+    let g = groups(args, false)?;
+    let mut scan = CutScan::new(frontier, span);
+    let mut stopped = false;
+    let mut i = 0;
+    while !stopped && i < g.blocks.len() {
+        let mut row = 0;
+        while !stopped && row < g.counts[i] {
+            let more = if at_mode {
+                scan.push_at(g.lens[i], g.blocks[i])
+            } else {
+                scan.push(g.lens[i], g.blocks[i])
+            };
+            if !more {
+                stopped = true;
+            }
+            row += 1;
+        }
+        i += 1;
+    }
+    put_opt(out, scan.cut());
+    out.push(b' ');
+    put_opt(out, scan.first);
+    out.push(b' ');
+    put_u64(out, scan.rows);
+    out.push(b' ');
+    put_bit(out, stopped);
+    Ok(())
+}
+
+fn rows_from(counts: &[u64], start: usize) -> u64 {
+    let mut total = 0;
+    let mut i = start;
+    while i < counts.len() {
+        total = add_sat(total, counts[i]);
+        i += 1;
+    }
+    total
+}
+
+fn take(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    let hold_from = args.number()?;
+    let range_to = args.number()?;
+    let span = args.number()?;
+    let g = groups(args, true)?;
+    match take_sealable(g.blocks.as_slice(), g.counts.as_slice(), g.lens.as_slice(), 0, hold_from, range_to, span) {
+        Some(t) => {
+            put_u64(out, t.cut);
+            out.push(b' ');
+            put_u64(out, t.rows);
+        }
+        None => put(out, b"none"),
+    }
+    Ok(())
+}
+
+/// `drain_all_sealable`: take while there is something to take, not once (#980, #1015).
+fn drain(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    let hold_from = args.number()?;
+    let range_to = args.number()?;
+    let span = args.number()?;
+    let g = groups(args, true)?;
+    let mut cuts: Vec<u64> = Vec::new();
+    let mut taken: Vec<u64> = Vec::new();
+    let mut start = 0;
+    loop {
+        match take_sealable(g.blocks.as_slice(), g.counts.as_slice(), g.lens.as_slice(), start, hold_from, range_to, span) {
+            Some(t) => {
+                if t.next <= start {
+                    return Err(Fail::PanicNontermination);
+                }
+                cuts.push(t.cut);
+                taken.push(t.rows);
+                start = t.next;
+            }
+            None => break,
+        }
+    }
+    put_u64(out, cuts.len() as u64);
+    let mut i = 0;
+    while i < cuts.len() && i < taken.len() {
+        out.push(b' ');
+        put_u64(out, cuts.as_slice()[i]);
+        out.push(b' ');
+        put_u64(out, taken.as_slice()[i]);
+        i += 1;
+    }
+    out.push(b' ');
+    put_u64(out, rows_from(g.counts.as_slice(), start));
+    Ok(())
+}
+
+const OP_OBSERVED: u8 = 0;
+const OP_SERVED_WHOLE: u8 = 1;
+const OP_SERVED_BY_SPLITTING: u8 = 2;
+const OP_TOO_LARGE: u8 = 3;
+const OP_SERVED: u8 = 4;
+const OP_SET_MAX: u8 = 5;
+const OP_CAPPED_AT: u8 = 6;
+const OP_CAPPED_AT_NONE: u8 = 7;
+
+fn window_command(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
+    let initial = args.number()?;
+    let target = args.number()?;
+    let min = args.number()?;
+    let max = args.number()?;
+    // Every operation is parsed before any runs, so a malformed line never half-runs.
+    let mut ops: Vec<u8> = Vec::new();
+    let mut values: Vec<u64> = Vec::new();
+    while args.more() {
+        args.word()?;
+        let mut op = OP_TOO_LARGE;
+        let mut value = 0;
+        if args.is(b"observed") {
+            op = OP_OBSERVED;
+            value = args.number()?;
+        } else if args.is(b"served_whole") {
+            op = OP_SERVED_WHOLE;
+            value = args.number()?;
+        } else if args.is(b"served_by_splitting") {
+            op = OP_SERVED_BY_SPLITTING;
+            value = args.number()?;
+        } else if args.is(b"too_large") {
+            op = OP_TOO_LARGE;
+        } else if args.is(b"served") {
+            op = OP_SERVED;
+            value = args.number()?;
+        } else if args.is(b"set_max") {
+            op = OP_SET_MAX;
+            value = args.number()?;
+        } else if args.is(b"capped_at") {
+            match args.option()? {
+                Some(c) => {
+                    op = OP_CAPPED_AT;
+                    value = c;
+                }
+                None => op = OP_CAPPED_AT_NONE,
+            }
+        } else {
+            return Err(Fail::Err(ERR_UNKNOWN_OP));
+        }
+        ops.push(op);
+        values.push(value);
+    }
+    if max < min.max(1) {
+        return Err(Fail::PanicClamp);
+    }
+    let mut w = AdaptiveWindow::new(initial, target, min, max);
+    let mut i = 0;
+    while i < ops.len() && i < values.len() {
+        let op = ops.as_slice()[i];
+        let value = values.as_slice()[i];
+        if op == OP_OBSERVED {
+            w.observed(value);
+        } else if op == OP_SERVED_WHOLE {
+            w.served_whole(value);
+        } else if op == OP_SERVED_BY_SPLITTING {
+            w.served_by_splitting(value);
+        } else if op == OP_TOO_LARGE {
+            w.too_large();
+        } else if op == OP_SERVED {
+            w.served(value);
+        } else if op == OP_SET_MAX {
+            w.set_max(value);
+        } else if op == OP_CAPPED_AT {
+            w = w.capped_at(Some(value));
+        } else {
+            w = w.capped_at(None);
+        }
+        i += 1;
+    }
+    put_u64(out, w.window);
+    out.push(b' ');
+    put_u64(out, w.max);
+    out.push(b' ');
+    put_u64(out, w.hard_max);
+    out.push(b' ');
+    put_u64(out, w.served_whole);
+    out.push(b' ');
+    put_opt(out, w.learned);
+    out.push(b' ');
+    put_u64(out, w.whole_streak as u64);
+    out.push(b' ');
+    put_u64(out, w.streak_needed as u64);
+    out.push(b' ');
+    put_bit(out, w.probing);
+    out.push(b' ');
+    put_bit(out, w.halved);
+    Ok(())
+}
+
+/// Appends the reply to one line (without its `\n`) to `out`, with its `\n`, or nothing for a blank
+/// line or a comment.
+pub fn respond(line: &[u8], too_long: bool, out: &mut Vec<u8>) {
+    if too_long || line.len() > MAX_LINE {
+        put(out, b"ERR line-too-long\n");
+        return;
+    }
+    let mut args = Args::new(line);
+    if !args.advance() {
+        return;
+    }
+    if args.line[args.start] == b'#' {
+        return;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let result = if args.is(b"ceiling") {
+        ceiling(&mut args, &mut body)
+    } else if args.is(b"rollback") {
+        rollback(&mut args, &mut body)
+    } else if args.is(b"provisional") {
+        provisional_command(&mut args, &mut body)
+    } else if args.is(b"scan") {
+        scan(&mut args, &mut body)
+    } else if args.is(b"take") {
+        take(&mut args, &mut body)
+    } else if args.is(b"drain") {
+        drain(&mut args, &mut body)
+    } else if args.is(b"window") {
+        window_command(&mut args, &mut body)
+    } else {
+        Err(Fail::Err(ERR_UNKNOWN_COMMAND))
+    };
+    match result {
+        Ok(()) => {
+            put(out, b"OK ");
+            put(out, body.as_slice());
+        }
+        Err(Fail::Err(code)) => {
+            put(out, b"ERR ");
+            put(out, error_name(code));
+        }
+        Err(Fail::PanicOverflow) => put(out, b"PANIC overflow"),
+        Err(Fail::PanicClamp) => put(out, b"PANIC clamp"),
+        Err(Fail::PanicNontermination) => put(out, b"PANIC nontermination"),
+    }
+    out.push(b'\n');
+}
+
+fn error_name(code: u8) -> &'static [u8] {
+    if code == ERR_UNKNOWN_COMMAND {
+        b"unknown-command"
+    } else if code == ERR_MISSING_ARGUMENT {
+        b"missing-argument"
+    } else if code == ERR_BAD_NUMBER {
+        b"bad-number"
+    } else if code == ERR_TRAILING_ARGUMENT {
+        b"trailing-argument"
+    } else if code == ERR_BAD_MODE {
+        b"bad-mode"
+    } else if code == ERR_ZERO_COUNT {
+        b"zero-count"
+    } else if code == ERR_TOO_MANY_ROWS {
+        b"too-many-rows"
+    } else if code == ERR_UNSORTED {
+        b"unsorted"
+    } else {
+        b"unknown-op"
+    }
+}
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// A write may take only some of the bytes.
+#[unconfined]
+fn write_all(mut bytes: &[u8]) -> bool {
+    while bytes.len() > 0 {
+        match io::write(OUTPUT, bytes) {
+            Ok(written) => {
+                if written == 0 {
+                    return false;
+                }
+                bytes = bytes.split_at(written).1;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Answers each line of standard input on standard output, in order, until the input ends. Exits 0
+/// at the end of the input and 2 if a read or a write fails.
+#[unconfined]
+pub fn serve() -> u8 {
+    let mut buffer = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    let mut reply: Vec<u8> = Vec::new();
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            if line.len() > 0 || too_long {
+                reply.truncate(0);
+                respond(line.as_slice(), too_long, &mut reply);
+                if !write_all(reply.as_slice()) {
+                    return 2;
+                }
+            }
+            return 0;
+        }
+        let mut i = 0;
+        while i < count && i < buffer.len() {
+            let b = buffer[i];
+            if b == b'\n' {
+                reply.truncate(0);
+                respond(line.as_slice(), too_long, &mut reply);
+                if !write_all(reply.as_slice()) {
+                    return 2;
+                }
+                line.truncate(0);
+                too_long = false;
+            } else if line.len() < MAX_LINE {
+                line.push(b);
+            } else {
+                too_long = true;
+            }
+            i += 1;
+        }
+    }
+}

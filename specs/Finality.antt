@@ -1,0 +1,73 @@
+-- Where finality puts the seal ceiling (nuthatch `core/src/window.rs`, `seal_ceiling`), and the
+-- decision `rollback_reorg` makes on a reorg (`core/src/cursor.rs`).
+
+from Prim.Native.Nat use ℕ, max, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond
+from std.Option use Option, none, some
+
+-- `Option::unwrap_or`.
+abbrev pub or_else : Option ℕ → ℕ → ℕ
+or_else none d = d
+or_else (some v) _ = v
+
+-- `Finality::Depth(depth)`: `tip.saturating_sub(depth)`.
+abbrev pub ceiling_depth : (depth tip : ℕ) → ℕ
+ceiling_depth depth tip = tip - depth
+
+-- `Finality::FinalizedTag { fallback_depth }`. A tag at or past the tip is what an endpoint aliasing
+-- `finalized` to `latest` answers, and it is not trusted (#1667).
+abbrev pub ceiling_tag : (fallback tip : ℕ) → Option ℕ → ℕ
+ceiling_tag fallback tip none = tip - fallback
+ceiling_tag fallback tip (some n) = cond (ltb n tip) n (tip - fallback)
+
+-- What `rollback_reorg` does: 0 noop, 1 rewind, 2 terminal (a `TerminalFault`), 3 the noop whose
+-- `ancestor + 1` overflows, where Nuthatch's debug and test builds panic.
+abbrev pub noop : ℕ
+noop = 0
+
+abbrev pub rewind : ℕ
+rewind = 1
+
+abbrev pub terminal : ℕ
+terminal = 2
+
+abbrev pub overflow : ℕ
+overflow = 3
+
+pub record Plan : Type 0 where
+  pub kind : ℕ
+  pub resume : ℕ
+  pub ancestor : ℕ
+  pub last_indexed : ℕ
+  pub sealed_through : ℕ
+  pub deepest : Bool
+
+-- A `Plan` from the struct's fields, in their order in `src/lib.rt`. Its model is this.
+abbrev pub plan_of :
+    (kind resume ancestor last_indexed sealed_through : ℕ) (deepest : Bool) → Plan
+plan_of kind resume ancestor last_indexed sealed_through deepest = record {
+  kind = kind; resume = resume; ancestor = ancestor; last_indexed = last_indexed;
+  sealed_through = sealed_through; deepest = deepest }
+
+-- Nothing below the nest's origin was indexed, so no rollback goes below it (#2174).
+abbrev pub effective_ancestor : ℕ → Option ℕ → ℕ
+effective_ancestor ancestor start_block = max ancestor (or_else start_block 0 - 1)
+
+-- The decision once the ancestor, the last indexed block and the watermark are known.
+abbrev pub decide : (deepest : Bool) (ancestor last sealed : ℕ) → Plan
+decide deepest ancestor last sealed =
+    cond (leb last ancestor)
+      (cond (eqb ancestor 18446744073709551615)
+        (plan_of overflow 0 ancestor last sealed deepest)
+        (plan_of noop (ancestor + 1) ancestor last sealed deepest))
+      (cond (ltb ancestor sealed)
+        (plan_of terminal 0 ancestor last sealed deepest)
+        (plan_of rewind (ancestor + 1) ancestor last sealed deepest))
+
+-- `rollback_reorg(nest, ancestor)` with the nest's `START_BLOCK_KEY`, `LAST_BLOCK_KEY` and
+-- `SEALED_THROUGH_KEY` meta values (`none` when missing or unparseable).
+abbrev pub rollback : (ancestor : ℕ) (start_block last_block sealed_through : Option ℕ) → Plan
+rollback ancestor start_block last_block sealed_through =
+    decide (eqb ancestor 0) (effective_ancestor ancestor start_block)
+      (or_else last_block (effective_ancestor ancestor start_block)) (or_else sealed_through 0)
