@@ -1,8 +1,41 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-# Builds src/ and proves every contract against specs/, lemmas/ and proofs/.
+# Builds src/lib.rt and proves every contract against specs/, lemmas/ and proofs/.
 rattle_library(
     name = "seal_cut",
     deps = ["@rattle//library/std"],
+)
+
+# The stdin/stdout oracle (README.md, "Wire protocol"). It is only src/main.rt, which calls
+# `seal_cut::serve`; building it proves that it never panics.
+rattle_binary(
+    name = "seal_cut_oracle",
+    srcs = ["src/main.rt"],
+    proofs = [],
+    root = "src/main.rt",
+    specs = [],
+    deps = [
+        ":seal_cut",
+        "@rattle//library/std",
+    ],
+)
+
+# Runs the oracle on the golden requests and compares its replies with the golden replies, which
+# came from the reference crate (scripts/gen_vectors.py).
+sh_test(
+    name = "golden_vectors",
+    size = "small",
+    srcs = ["scripts/run_vectors.sh"],
+    args = [
+        "$(rootpath :seal_cut_oracle)",
+        "$(rootpath vectors/oracle_cases.in)",
+        "$(rootpath vectors/oracle_cases.out)",
+    ],
+    data = [
+        ":seal_cut_oracle",
+        "vectors/oracle_cases.in",
+        "vectors/oracle_cases.out",
+    ],
 )

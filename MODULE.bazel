@@ -6,3 +6,6 @@ local_path_override(
     module_name = "rattle",
     path = "../rattle/rattle",
 )
+
+# For the golden-vector test; rattle already depends on this version.
+bazel_dep(name = "rules_shell", version = "0.8.0")
