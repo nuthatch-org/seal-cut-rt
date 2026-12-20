@@ -143,3 +143,9 @@ aged (some o) (some c) = leb seal_table_age_secs (c - o)
 abbrev pub provisional : (rows bytes floor : ℕ) (oldest cut_time : Option ℕ) → Bool
 provisional rows bytes floor oldest cut_time =
     ltb rows floor && (ltb bytes seal_table_bytes_floor && not (aged oldest cut_time))
+
+-- A candidate block, if there is one, in `[low, hold)`. `take_sealable` keeps the scan's first row
+-- and size cut so, with `low` the first group's block, and so its cut takes that group (#980).
+abbrev pub Within : Option ℕ → (low hold : ℕ) → Type 0
+Within none _ _ = Unit {0}
+Within (some x) low hold = (low ≤ x) × (x < hold)

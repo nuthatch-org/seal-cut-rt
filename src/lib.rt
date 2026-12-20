@@ -396,17 +396,23 @@ pub fn take_sealable(
     if start >= n {
         return None;
     }
-    if blocks[start] >= hold_from {
+    let first_block = blocks[start];
+    if first_block >= hold_from {
         return None;
     }
     let frontier = hold_from.saturating_sub(1).min(range_to);
     let mut scan = CutScan::new(frontier, seal_span);
     let mut stopped = false;
     let mut group = start;
-    while !stopped && group < n && blocks[group] < hold_from {
+    while !stopped && group < n {
+        let block = blocks[group];
+        // The buffer is sorted by block, so `block < first_block` never happens; stopping there
+        // keeps every candidate at or past `first_block`, so a cut always takes group `start`.
+        if block >= hold_from || block < first_block {
+            break;
+        }
         let count = counts[group];
         let len = lens[group];
-        let block = blocks[group];
         let mut row = 0;
         while !stopped && row < count {
             if !scan.push_at(len, block) {

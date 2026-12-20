@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use ℕ, min, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.seal_cut.specs.Cut use
-    Scan, ScanValid, aged, cut, earliest, frontier_of, new_scan, past_span, provisional, push,
+    Scan, ScanValid, Within, aged, cut, earliest, frontier_of, new_scan, past_span, provisional, push,
     push_at, push_at_more, push_more, seal_direct_batch, seal_table_bytes_floor, span_end, usize_max
 from std.Bool use Bool, false, true
 from std.Option use Option, none, some
@@ -100,3 +100,16 @@ pub provisional_under_floors : (rows bytes floor : ℕ) (oldest cut_time : Optio
     → provisional rows bytes floor oldest cut_time ≡ true
     → (rows < floor) × (bytes < seal_table_bytes_floor) × (aged oldest cut_time ≡ false)
 provisional_under_floors rows bytes floor oldest cut_time held = grind
+
+-- `take_sealable`'s scan: a row in `[low, hold)` keeps the first row and the size cut there, and
+-- the frontier as it was.
+pub push_at_within : (s : Scan) (len block low hold : ℕ) → low ≤ block → block < hold
+    → Within s.first low hold → Within s.size_cut low hold
+    → Within (push_at s len block).first low hold × Within (push_at s len block).size_cut low hold
+      × ((push_at s len block).frontier ≡ s.frontier)
+push_at_within s len block low hold above below first sized = grind
+
+-- So its cut is in `[low, hold)` too: at or past the first row (#980), and below `hold_from` (#1144).
+pub cut_within : (s : Scan) (c low hold : ℕ) → hold ≤ usize_max → s.frontier < hold
+    → Within s.first low hold → Within s.size_cut low hold → cut s ≡ some c → (low ≤ c) × (c < hold)
+cut_within s c low hold small low_frontier first sized found = grind
