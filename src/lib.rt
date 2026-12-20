@@ -1,7 +1,7 @@
 //! seal-cut-rt: Nuthatch's Seal-Cut, AdaptiveWindow and reorg/finality rollback decision, proved.
 //!
 //! Each kernel function below is `#[total]` and its contract says it computes the executable model of
-//! the same name in `specs/` (`specs/Cut.antt`, `specs/Window.antt`, `specs/Finality.antt`); the
+//! the same name in `specs/` (`specs/Cut.antt`, `specs/AdaptiveWindow.antt`, `specs/Finality.antt`); the
 //! theorems in `lemmas/` say what those models guarantee (bounds, monotonicity, rollback safety). The
 //! code mirrors Nuthatch at commit 634cc121 statement for statement where Rattle allows:
 //!
@@ -404,9 +404,12 @@ pub fn take_sealable(
     let mut stopped = false;
     let mut group = start;
     while !stopped && group < n && blocks[group] < hold_from {
+        let count = counts[group];
+        let len = lens[group];
+        let block = blocks[group];
         let mut row = 0;
-        while !stopped && row < counts[group] {
-            if !scan.push_at(lens[group], blocks[group]) {
+        while !stopped && row < count {
+            if !scan.push_at(len, block) {
                 stopped = true;
             }
             row += 1;
@@ -469,7 +472,8 @@ fn next_window(window: u64, target: u64, logs: u64) -> u64
     if logs == 0 {
         return mul_sat(window, 4);
     }
-    let scaled = (window as u128 * target as u128 / logs as u128) as u64;
+    // `% 2^64` spells out the low 64 bits that Rust's `as u64` keeps, so the cast always fits.
+    let scaled = (window as u128 * target as u128 / logs as u128 % 18_446_744_073_709_551_616u128) as u64;
     clamp(scaled, (window / 4).max(1), mul_sat(window, 4))
 }
 
@@ -705,7 +709,8 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     let mut digits = [0u8; 20];
     let mut k = 0;
     let mut n = value;
-    loop {
+    // A `u64` has at most 20 digits, so `k < 20` never ends this loop early; it bounds `digits[k]`.
+    while k < 20 {
         digits[k] = b'0' + (n % 10) as u8;
         k += 1;
         n /= 10;
@@ -739,12 +744,14 @@ fn is_space(b: u8) -> bool {
 }
 
 /// The tokens of a line, split on spaces and tabs, after any one trailing `\r` is dropped.
+#[derive(Drop)]
 struct Args<'a> {
     line: &'a [u8],
     pos: usize,
     /// The current token is `line[start..end]`.
     start: usize,
     end: usize,
+    ghost bounds: { start ≤ end × end ≤ pos × pos ≤ length line.now },
 }
 
 impl<'a> Args<'a> {
@@ -835,6 +842,11 @@ impl<'a> Args<'a> {
         Ok(Some(self.parse()?))
     }
 
+    /// Whether the current token starts with `b`.
+    fn starts_with(&self, b: u8) -> bool {
+        self.start < self.end && self.line[self.start] == b
+    }
+
     fn done(&self) -> Result<(), Fail> {
         if self.more() {
             return Err(Fail::Err(ERR_TRAILING_ARGUMENT));
@@ -844,14 +856,18 @@ impl<'a> Args<'a> {
 }
 
 /// `(block, count, json_len)` groups, each standing for `count` rows.
+#[derive(Drop)]
 struct Groups {
     blocks: Vec<u64>,
     counts: Vec<u64>,
     lens: Vec<u64>,
+    ghost same_length: { length counts ≡ length blocks × length lens ≡ length blocks },
 }
 
 fn groups(args: &mut Args, sorted: bool) -> Result<Groups, Fail> {
-    let mut g = Groups { blocks: Vec::new(), counts: Vec::new(), lens: Vec::new() };
+    let mut blocks: Vec<u64> = Vec::new();
+    let mut counts: Vec<u64> = Vec::new();
+    let mut lens: Vec<u64> = Vec::new();
     let mut total: u64 = 0;
     let mut last: Option<u64> = None;
     while args.more() {
@@ -876,11 +892,11 @@ fn groups(args: &mut Args, sorted: bool) -> Result<Groups, Fail> {
             }
         }
         last = Some(block);
-        g.blocks.push(block);
-        g.counts.push(count);
-        g.lens.push(len);
+        blocks.push(block);
+        counts.push(count);
+        lens.push(len);
     }
-    Ok(g)
+    Ok(Groups { blocks, counts, lens })
 }
 
 fn ceiling(args: &mut Args, out: &mut Vec<u8>) -> Result<(), Fail> {
@@ -1159,7 +1175,7 @@ pub fn respond(line: &[u8], too_long: bool, out: &mut Vec<u8>) {
     if !args.advance() {
         return;
     }
-    if args.line[args.start] == b'#' {
+    if args.starts_with(b'#') {
         return;
     }
     let mut body: Vec<u8> = Vec::new();

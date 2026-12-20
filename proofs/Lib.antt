@@ -1,0 +1,5 @@
+-- seal-cut-rt's proofs: the answers to the goals of src/lib.rt's contracts, checked by the
+-- Rattle prover in the bazel `theorem` action of //:seal_cut.
+
+mod proofs {𝓁} where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

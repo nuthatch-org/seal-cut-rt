@@ -3,7 +3,7 @@
 -- `Ord::clamp` a `min > max`; and the properties behind #458, #672 and #1170.
 
 from Prim.Native.Nat use ℕ, max, min, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.seal_cut.specs.Window use
+from Rattle.seal_cut.specs.AdaptiveWindow use
     Valid, Window, capped, capped_at, clamp, double, doubled, evidence_ceiling, learned_after,
     lesson, lifts, next_window, observed, saturated, scaled, served, served_by_splitting,
     served_whole, set_max, split_at, start, too_large, whole_step, count, word_max, word_size

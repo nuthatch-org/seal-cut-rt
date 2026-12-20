@@ -1,0 +1,35 @@
+-- The invariants and measures of src/lib.rt's loops.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.seal_cut.crate.given use put_u64-given, impl-Args-a-advance-given, groups-given, take_sealable-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+-- `k` counts the digits written so far, at most the 20 of `u64::MAX`.
+abbrev pub put_u64 {𝓁} : put_u64-given {𝓁, _}
+put_u64 = record { loop-k = λ now. now.k ≤ 20; loop-k-2 = λ now. now.k ≤ 20 }
+
+abbrev pub impl-Args-a-advance {𝓁} : impl-Args-a-advance-given {𝓁, _}
+impl-Args-a-advance = record {
+  loop-self = λ now. now.self.old.pos ≤ length now.self.old.line.now;
+  loop-self-2 = λ now. now.self-initial.old.pos ≤ now.self.old.pos × now.self.old.pos ≤ length now.self.old.line.now;
+}
+
+-- The three columns grow together.
+abbrev pub groups {𝓁} : groups-given {𝓁, _}
+groups = record {
+  loop-args = λ now. length now.counts ≡ length now.blocks × length now.lens ≡ length now.blocks;
+}
+
+abbrev pub take_sealable {𝓁} : take_sealable-given {𝓁, _}
+take_sealable = record {
+  loop-stopped = λ now. now.start ≤ now.group × now.group ≤ now.n;
+  loop-stopped-measure = λ now. now.n - now.group;
+  loop-stopped-then-blocks-hold_from = λ now. now.group < now.n;
+  loop-stopped-then-blocks-hold_from-measure = λ now. now.count - now.row;
+  loop-next = λ now. now.start ≤ now.next × now.next ≤ now.n;
+  loop-next-measure = λ now. now.n - now.next;
+}
