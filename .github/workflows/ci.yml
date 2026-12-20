@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build reference/
+        run: cargo build --release --manifest-path reference/Cargo.toml
+      - name: reference/ answers the golden vectors
+        run: scripts/run_vectors.sh reference/target/release/seal-cut-reference vectors/oracle_cases.in vectors/oracle_cases.out
+      - name: Check script syntax
+        run: |
+          bash -n scripts/run_vectors.sh
+          bash -n scripts/differential.sh
+          python3 -m py_compile scripts/check_specs.py scripts/gen_vectors.py scripts/random_requests.py
